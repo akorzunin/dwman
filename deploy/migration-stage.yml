@@ -90,6 +90,19 @@
       changed_when: true
       no_log: true
 
+    - name: Verify the retained Vault snapshot decrypts to the stopped source archive
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail;
+          ansible-vault decrypt --vault-password-file {{ migration_vault_password_file | quote }}
+          --output - {{ (migration_backup_dir ~ '/' ~ migration_environment ~ '-' ~ migration_archive.stat.checksum ~ '.tar.vault') | quote }}
+          | sha256sum
+      register: migration_verified_backup
+      changed_when: false
+      failed_when: migration_verified_backup.rc != 0 or migration_verified_backup.stdout.split()[0] != migration_archive.stat.checksum
+      no_log: true
+
     - name: Create the destination project directory
       ansible.builtin.file:
         path: "{{ migration_project_dir }}"

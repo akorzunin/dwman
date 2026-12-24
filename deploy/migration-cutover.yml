@@ -47,6 +47,9 @@
     use_proxy: false
     follow_redirects: none
     timeout: 30
+  delegate_to: "{{ migration_dns_updater | default('localhost') }}"
+  vars:
+    ansible_connection: "{{ 'local' if migration_dns_updater | default('localhost') == 'localhost' else 'ssh' }}"
   register: migration_dns_update
   failed_when: false
   no_log: true
@@ -58,33 +61,10 @@
       - (migration_dns_update.content | default('')).splitlines() | first | default('') == 'OK'
     fail_msg: DuckDNS update failed. Keep source stopped and CI paused; DNS may already have changed. Inspect before retrying.
 
-- name: Wait until the service resolves only to the destination
-  ansible.builtin.command:
-    argv:
-      - "{{ ansible_playbook_python }}"
-      - -c
-      - >-
-        import socket,sys;
-        assert {r[4][0] for r in socket.getaddrinfo(sys.argv[1],443)} == {sys.argv[2]}
-      - "{{ migration_domain }}"
-      - "{{ migration_destination_ipv4 }}"
-  changed_when: false
-  register: migration_dns_check
-  until: migration_dns_check.rc == 0
-  retries: 30
-  delay: 10
-
-- name: Verify public TLS and application health with normal certificate validation
-  ansible.builtin.uri:
-    url: "{{ migration_url }}/health"
-    use_proxy: false
-    validate_certs: true
-    follow_redirects: none
-    timeout: 15
-  register: migration_https
-  until: migration_https.status | default(0) == 200
-  retries: 30
-  delay: 10
+- name: Wait for public DNS and HTTPS after cutover
+  ansible.builtin.import_tasks: verify-public.yml
+  vars:
+    migration_probe_retries: 30
 
 - name: Verify the public login uses the stable callback
   ansible.builtin.uri:
@@ -93,6 +73,9 @@
     validate_certs: true
     follow_redirects: none
     status_code: [302, 307]
+  delegate_to: remote_workstation
+  vars:
+    ansible_connection: ssh
   register: migration_login
   no_log: true
 
@@ -103,11 +86,11 @@
       - -c
       - >-
         import sys,urllib.parse as u;
-        url=u.urlsplit(sys.argv[1]);
+        url=u.urlsplit(sys.stdin.read().strip());
         assert url.scheme == 'https' and url.netloc == 'accounts.spotify.com';
-        assert u.parse_qs(url.query).get('redirect_uri') == [sys.argv[2]]
-      - "{{ migration_login.location | default('') }}"
+        assert u.parse_qs(url.query).get('redirect_uri') == [sys.argv[1]]
       - "{{ migration_url }}/get_token"
+    stdin: "{{ migration_login.location | default('') }}"
   changed_when: false
   no_log: true
 

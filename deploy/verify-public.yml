@@ -1,0 +1,37 @@
+---
+# Probe DNS and HTTPS from the same external host. The controller's sing-box
+# can route DuckDNS directly based on TLS SNI even when connecting by IP.
+- name: Verify public DNS points only at the destination
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - >-
+        import socket,sys;
+        sys.exit({r[4][0] for r in socket.getaddrinfo(sys.argv[1],443)} != {sys.argv[2]})
+      - "{{ migration_domain }}"
+      - "{{ migration_destination_ipv4 }}"
+  delegate_to: remote_workstation
+  vars:
+    ansible_connection: ssh
+  changed_when: false
+  register: migration_dns_check
+  until: migration_dns_check.rc == 0
+  retries: "{{ migration_probe_retries | default(2) }}"
+  delay: 10
+
+- name: Verify public TLS and application health
+  ansible.builtin.uri:
+    url: "{{ migration_url }}/health"
+    use_proxy: false
+    validate_certs: true
+    follow_redirects: none
+    status_code: 200
+    timeout: 15
+  delegate_to: remote_workstation
+  vars:
+    ansible_connection: ssh
+  register: migration_https
+  until: migration_https.status | default(0) == 200
+  retries: "{{ migration_probe_retries | default(2) }}"
+  delay: 10

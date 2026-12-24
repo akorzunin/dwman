@@ -1,0 +1,155 @@
+---
+# One controller, one writer. Never re-run stage after a partial transfer.
+- name: Confirm the test move and check controller inputs before changing either host
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: [test.yml]
+  tasks:
+    - name: Require an explicit move between two distinct dynamic hosts
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode and ansible_limit is not defined
+          - ansible_run_tags | list == ['all'] and ansible_skip_tags | length == 0
+          - migration_action is not defined and migration_github_apply is not defined
+          - migration_environment == 'test' and migration_github_repo == 'akorzunin/dwman'
+          - migration_domain == 'test-dwman.duckdns.org'
+          - migration_source is match('^dyn[1-9][0-9]*$') and migration_source in hostvars
+          - migration_destination is match('^dyn[1-9][0-9]*$') and migration_destination in hostvars
+          - migration_source != migration_destination
+          - hostvars[migration_source].ansible_host != migration_destination_ipv4
+          - migration_confirm | default('') == migration_source ~ ':' ~ migration_destination ~ ':test'
+        fail_msg: Supply migration_source, migration_destination and migration_confirm=SOURCE:DESTINATION:test. Run the entire playbook.
+
+    - name: Require the GitHub test target to match the running source
+      ansible.builtin.command:
+        argv: [gh, variable, get, SERVER_GROUP, --repo, "{{ migration_github_repo }}", --env, test]
+      register: migration_current_target
+      changed_when: false
+      failed_when: migration_current_target.rc != 0 or migration_current_target.stdout != migration_source
+
+    - name: Check that the stable hostname still belongs to the source
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - >-
+            import socket,sys;
+            sys.exit({r[4][0] for r in socket.getaddrinfo(sys.argv[1],443)} != {sys.argv[2]})
+          - "{{ migration_domain }}"
+          - "{{ hostvars[migration_source].ansible_host }}"
+      changed_when: false
+
+    - name: Check the applied destination SSH pin before downtime
+      ansible.builtin.command:
+        argv: [ssh-keygen, -F, "{{ migration_destination_ipv4 }}", -f, "{{ migration_github_known_hosts_file }}"]
+      changed_when: false
+      no_log: true
+
+    - name: Check shared DNS credentials before downtime
+      ansible.builtin.include_vars:
+        file: "{{ migration_external_vars_file }}"
+        name: migration_external
+      no_log: true
+
+    - name: Require working credentials and the trusted DNS updater
+      ansible.builtin.assert:
+        that:
+          - migration_external.DUCKDNS_TOKEN | trim | length > 0
+          - "'remote_workstation' in hostvars"
+          - lookup('ansible.builtin.file', migration_github_key_file) is search('BEGIN OPENSSH PRIVATE KEY')
+      no_log: true
+
+    - name: Verify the workstation can reach DuckDNS without sending credentials
+      ansible.builtin.uri:
+        url: https://www.duckdns.org/
+        use_proxy: false
+        follow_redirects: none
+        timeout: 10
+      delegate_to: remote_workstation
+      vars:
+        ansible_connection: ssh
+
+- name: Stage and validate HTTPS on the primary IP only
+  ansible.builtin.import_playbook: prepare-https.yml
+  vars:
+    migration_prepare_https: true
+    migration_primary_https: true
+
+- name: Validate the running source and empty destination before freezing deployments
+  ansible.builtin.import_playbook: migrate.yml
+
+- name: Freeze only test deployments without disabling the shared main workflow
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: [test.yml]
+  tasks:
+    - name: Require the existing stable Spotify callback on the source
+      ansible.builtin.assert:
+        that: "('SPOTIPY_REDIRECT_URL=https://' ~ migration_domain ~ '/get_token') in migration_source_info.Config.Env"
+      no_log: true
+
+    - name: Refuse to interrupt active test workflows
+      ansible.builtin.import_tasks: require-idle.yml
+
+    # ci.yaml passes SERVER_GROUP to --limit against a one-host inventory.
+    # This unmatched alias prevents deployment even if a new push starts a run.
+    - name: Make the test deployment limit match neither source nor destination
+      ansible.builtin.command:
+        argv: [gh, variable, set, SERVER_GROUP, --repo, "{{ migration_github_repo }}", --env, test, --body, dwman_migration_paused]
+      changed_when: true
+
+    - name: Verify the test deployment freeze
+      ansible.builtin.command:
+        argv: [gh, variable, get, SERVER_GROUP, --repo, "{{ migration_github_repo }}", --env, test]
+      register: migration_limit
+      changed_when: false
+      failed_when: migration_limit.rc != 0 or migration_limit.stdout != 'dwman_migration_paused'
+
+    - name: Catch runs that started before the freeze took effect
+      ansible.builtin.import_tasks: require-idle.yml
+
+- name: Stop the single writer and restore the verified encrypted snapshot on the destination
+  ansible.builtin.import_playbook: migrate.yml
+  vars:
+    migration_action: stage
+    migration_ci_paused: true
+    migration_spotify_registered: true
+
+- name: Recheck both containers and move only the application DNS record
+  ansible.builtin.import_playbook: migrate.yml
+  vars:
+    migration_action: cutover
+    migration_ci_paused: true
+    migration_spotify_registered: true
+    migration_dns_updater: remote_workstation
+
+- name: Keep deployments paused until the migrated application is verified
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: [test.yml]
+  tasks:
+    - name: Check application behavior before releasing test deployments
+      ansible.builtin.pause:
+        prompt: >-
+          Verify Spotify login, settings, playlist saving and Telegram at https://{{ migration_domain }}.
+          Type 'verified {{ migration_destination }}' to update GitHub test and resume deployments
+      register: migration_review
+
+    - name: Stop before GitHub handoff if application validation is incomplete
+      ansible.builtin.assert:
+        that: migration_review.user_input | default('') == 'verified ' ~ migration_destination
+        fail_msg: Keep the old source stopped. Finish validation and resume with github-handoff.yml, not move-test.yml.
+
+- name: Upload the new one-host test inventory and restore the deployment limit last
+  ansible.builtin.import_playbook: github-handoff.yml
+  vars:
+    migration_ci_paused: true
+    migration_spotify_registered: true
+    migration_app_validated: true
+    migration_github_apply: true

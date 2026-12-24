@@ -10,6 +10,40 @@ port 8088 and the test environment. Override with `-e migration_source=...` /
 supervised, not automatic failover. The ge2 → dyn1 migration was completed on
 2026-11-23; see [the migration record](migration-2026-11-23.md).
 
+## Move test between floating-IP VPN nodes
+
+Run from `deploy/` on the `test` branch with the authenticated `gh` CLI, the
+sibling infrastructure checkout, restored SSH identities for both hosts and
+the destination's applied `known_hosts`. The existing Spotify callback must
+already be registered. Ensure the source is the current DNS and GitHub target,
+the destination has no DWMan instance/data or unrelated Caddy router, and no
+one pushes or dispatches test deployments during the move. Expect downtime.
+
+```sh
+ansible-playbook -i ../../ansible-playbooks/hosts \
+  --vault-password-file ../../ansible-playbooks/.ansible_pass move-test.yml \
+  -e migration_source=dyn2 -e migration_destination=dyn1 -e migration_confirm=dyn2:dyn1:test
+```
+
+This prepares Caddy on the **primary** IP after checking Naïve owns only the
+floating IP. It preflights both hosts, checks for active test workflows and
+sets the `test` environment's `SERVER_GROUP` limit to `dwman_migration_paused`.
+This alias matches neither one-host inventory; new test deploys will fail to
+select a host. It does not disable CI or alter `main`. The play stops the source,
+checks an encrypted archive, stages the exact image and data, then updates only
+`test-dwman` via `remote_workstation`. After TLS/health/callback checks, test the
+app at the prompt. Type **`verified dyn1`** only after successful validation.
+The GitHub handoff installs the new scoped secrets and restores `SERVER_GROUP`
+last. Verify the next deployment; VM destruction is a separate operation.
+
+**On failure**, inspect both hosts and the GitHub `test` variables. Do not
+rerun the whole play after stage begins. Keep the source stopped and the limit
+paused. For a completed stage use the cutover command below with the same
+source/destination/confirmation overrides and `-e migration_dns_updater=remote_workstation`.
+After validation, resume with `github-handoff.yml` and those same host overrides.
+For a partial copy follow the rollback section. Copy the verified Vault snapshot
+off the controller before retiring the source.
+
 ## Credentials and boundaries
 
 - Inventory, verified SSH identities, sudo, Docker and VPN services remain in
@@ -17,11 +51,10 @@ supervised, not automatic failover. The ge2 → dyn1 migration was completed on
 - `ansible.cfg` enables strict host-key checking and the Vault-backed SSH agent.
   Do not use the infrastructure's default `host_key_checking=False` for migration.
   Check inventory connection overrides also retain verified destination pins.
-- `migration_external_vars_file` selects `~/Dropbox/ssh/external_vars.yml`, the
-  current shared Vault source (the infrastructure-local copy lacks DuckDNS).
-  Override the path in `test.yml` on other controllers. Only cutover loads its
-  Vault-backed `DUCKDNS_TOKEN`, on the controller, with
-  logging suppressed. Keep one source of truth; don't copy the account token into
+- `migration_external_vars_file` selects the shared `external_vars.yml` linked
+  by the infrastructure checkout. The controller decrypts `DUCKDNS_TOKEN` with
+  logging suppressed. The automated move delegates the update to the trusted
+  workstation; standalone cutover defaults to the controller. Keep one source of truth; don't copy the account token into
   this repository or GitHub. Override that path for a future dedicated service Vault.
 - Spotify/app secrets are taken from the source container and persisted in a
   destination `.env` with mode 0600. Normal `deploy.yml` now also persists settings,
@@ -33,13 +66,20 @@ supervised, not automatic failover. The ge2 → dyn1 migration was completed on
   cleanup. Inspect `/tmp/dwman-migration-*`, the source tempfile reported by Ansible,
   and destination `migration-data.tar` after interruption. Do not print DB records.
 
+Cutover and GitHub handoff require SSH access to `remote_workstation` for
+public DNS and HTTPS checks. It resolves the service name, checks the destination
+IP and verifies TLS and `/health` directly. Cutover also checks `/login` there.
+This avoids the controller's sing-box rule that routes DuckDNS directly even
+when it detects the hostname via TLS SNI. `migration_dns_updater` selects only
+where the DuckDNS update runs.
+
 Requires Ansible 12/Core 2.19+, Docker Compose with `--wait`, controller PyYAML
 (for offline tests), and Python 3/tar/Docker on both hosts. Use one controller;
 there is no distributed lock. Run offline checks with:
 
 ```sh
 python3 -m unittest discover -s . -p 'test_*.py'
-ansible-lint migrate.yml migration-stage.yml migration-cutover.yml prepare-https.yml deploy.yml github-handoff*.yml
+ansible-lint migrate.yml migration-stage.yml migration-cutover.yml verify-public.yml prepare-https.yml deploy.yml github-handoff*.yml
 ```
 
 ## 1. One-time hostname / Spotify setup
@@ -191,7 +231,8 @@ has no direct Docker socket access. SSH extra args leave the action's common arg
 free to select its uploaded `known_hosts` file.
 It never uses `ssh-keyscan`. `migration_github_key_file` and
 `migration_github_known_hosts_file` are configurable in `test.yml`; the latter
-currently selects dyn1's applied-state pins. No Spotify/API/Telegram secrets or
+selects the destination's applied-state pins. A new random CI-only password
+encrypts this inventory; the infrastructure Vault password is not uploaded. No Spotify/API/Telegram secrets or
 `IGNORE_CORS` are changed. Values written:
 
 | Setting | Value |

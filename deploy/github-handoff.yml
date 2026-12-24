@@ -11,9 +11,10 @@
     migration_github_apply: false
     migration_url: "https://{{ migration_domain }}"
     migration_github_variables:
-      SERVER_GROUP: "{{ migration_destination }}"
       DEPLOY_URL: "{{ migration_url }}"
       PORT: "{{ migration_port | string }}"
+      # Restore the deploy limit only after all other settings are installed.
+      SERVER_GROUP: "{{ migration_destination }}"
   tasks:
     - name: Validate the scoped GitHub target
       ansible.builtin.assert:

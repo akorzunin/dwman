@@ -9,24 +9,8 @@
       - migration_github_key_file | length > 0
     fail_msg: Complete cutover and app checks, keep CI paused, and supply the explicit acknowledgements.
 
-- name: Refuse a handoff while a branch workflow is queued or running
-  ansible.builtin.command:
-    argv:
-      - gh
-      - api
-      - --method
-      - GET
-      - "repos/{{ migration_github_repo }}/actions/runs"
-      - -f
-      - "branch={{ migration_environment }}"
-      - -f
-      - "status={{ item }}"
-      - --jq
-      - .total_count
-  loop: [queued, in_progress, waiting, pending, requested]
-  register: migration_github_active
-  changed_when: false
-  failed_when: migration_github_active.rc != 0 or migration_github_active.stdout | trim != '0'
+- name: Recheck test branch activity before changing deployment credentials
+  ansible.builtin.import_tasks: require-idle.yml
 
 - name: Select SSH transport for both remote inventory hosts
   ansible.builtin.add_host:
@@ -69,24 +53,8 @@
       - receipt.destination == migration_destination
       - receipt.domain == migration_domain
 
-- name: Verify public DNS still points only at the destination
-  ansible.builtin.command:
-    argv:
-      - "{{ ansible_playbook_python }}"
-      - -c
-      - >-
-        import socket,sys;
-        assert {r[4][0] for r in socket.getaddrinfo(sys.argv[1],443)} == {sys.argv[2]}
-      - "{{ migration_domain }}"
-      - "{{ migration_destination_ipv4 }}"
-  changed_when: false
-
-- name: Verify public TLS and application health
-  ansible.builtin.uri:
-    url: "{{ migration_url }}/health"
-    use_proxy: false
-    validate_certs: true
-    follow_redirects: none
+- name: Recheck public DNS and HTTPS before changing deployment credentials
+  ansible.builtin.import_tasks: verify-public.yml
 
 - name: Build a portable one-host inventory with no controller filesystem paths
   ansible.builtin.set_fact:
@@ -123,19 +91,9 @@
   changed_when: false
   no_log: true
 
-- name: Vault-encrypt the scoped inventory before uploading it
-  ansible.builtin.command:
-    argv:
-      - ansible-vault
-      - encrypt
-      - --vault-password-file
-      - "{{ migration_vault_password_file }}"
-      - --output
-      - '-'
-    stdin: "{{ migration_github_inventory | to_nice_yaml }}"
-    stdin_add_newline: false
-  register: migration_github_encrypted_inventory
-  changed_when: false
+- name: Generate an independent CI Vault password instead of uploading the infrastructure password
+  ansible.builtin.set_fact:
+    migration_ci_password: "{{ lookup('ansible.builtin.password', '/dev/null', length=48, chars=['ascii_letters', 'digits']) }}"
   no_log: true
 
 # Keep plaintext key material in process memory/stdin, not argv or temp files.
@@ -148,7 +106,7 @@
     stdin_add_newline: false
   loop:
     - name: ANSIBLE_HOSTS
-      value: "{{ migration_github_encrypted_inventory.stdout }}"
+      value: "{{ migration_github_inventory | to_nice_yaml | ansible.builtin.vault(migration_ci_password) }}"
     - name: SSH_KNOWN_HOSTS
       value: "{{ migration_github_pins }}"
   changed_when: true
@@ -159,7 +117,7 @@
 - name: Upload the inventory Vault password through stdin only
   ansible.builtin.command:
     argv: [gh, secret, set, ANSIBLE_PASS, --repo, "{{ migration_github_repo }}", --env, "{{ migration_environment }}"]
-    stdin: "{{ lookup('ansible.builtin.file', migration_vault_password_file) }}"
+    stdin: "{{ migration_ci_password }}"
     stdin_add_newline: false
   changed_when: true
   no_log: true

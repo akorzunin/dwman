@@ -1,10 +1,24 @@
 ---
-# Does not start Caddy: dedicated VPN nodes must enter shared HTTPS mode first.
+# By default only stage the site. Floating-IP exits can opt into a separate primary listener.
 - name: Stage a DWMan site for the infrastructure-owned HTTPS router
   hosts: "{{ migration_destination | default('dyn1') }}"
   gather_facts: false
+  any_errors_fatal: true
   become: true
   vars_files: [test.yml]
+  vars:
+    migration_primary_config: |
+      {
+          default_bind {{ ansible_host }}
+          auto_https disable_redirects
+      }
+
+      # An automatically generated redirect listener can claim wildcard :80.
+      http://{{ migration_domain }} {
+          redir https://{{ migration_domain }}{uri} permanent
+      }
+
+      import /etc/caddy/sites/dwman-{{ migration_environment }}.caddy
   tasks:
     - name: Require one destination and explicit preparation acknowledgement
       ansible.builtin.assert:
@@ -13,6 +27,41 @@
           - migration_prepare_https | default(false) | bool
           - migration_domain is match('^[a-z0-9][a-z0-9-]*\.duckdns\.org$')
           - not ansible_check_mode
+
+    - name: Check both VPN bindings before staging a primary-address listener
+      when: migration_primary_https | default(false) | bool
+      block:
+        - name: Read the public Naive listeners
+          ansible.builtin.command:
+            argv: [docker, compose, port, naive, "{{ item }}"]
+            chdir: /srv/deploy/vpn-node
+          loop: [8080, 8443]
+          register: migration_vpn_ports
+          changed_when: false
+
+        - name: Read the addresses assigned to the destination
+          ansible.builtin.setup:
+            gather_subset: ['!all', network]
+
+        - name: Require the primary IP and a distinct floating VPN address
+          vars:
+            floating: "{{ migration_vpn_ports.results[0].stdout.split(':')[0] }}"
+          ansible.builtin.assert:
+            that:
+              - ansible_host == ansible_facts.default_ipv4.address
+              - floating in ansible_facts.all_ipv4_addresses
+              - floating != ansible_host
+              - migration_vpn_ports.results[0].stdout == floating ~ ':80'
+              - migration_vpn_ports.results[1].stdout == floating ~ ':443'
+
+        - name: Check for an existing router before modifying any sites
+          ansible.builtin.stat:
+            path: "{{ migration_caddy_dir }}/config/Caddyfile"
+          register: migration_router
+
+        - name: Never replace a different or shared HTTPS router
+          ansible.builtin.assert:
+            that: not migration_router.stat.exists or migration_router.stat.checksum == migration_primary_config | hash('sha1')
 
     - name: Create persistent Caddy directories
       ansible.builtin.file:
@@ -42,7 +91,32 @@
               reverse_proxy 127.0.0.1:{{ migration_port }}
           }
 
+    - name: Start the dedicated primary-address listener without touching the VPN
+      when: migration_primary_https | default(false) | bool
+      block:
+        - name: Install only the verified primary-address configuration
+          ansible.builtin.copy:
+            dest: "{{ migration_caddy_dir }}/config/Caddyfile"
+            mode: '0644'
+            content: "{{ migration_primary_config }}"
+
+        - name: Validate the staged router and site
+          ansible.builtin.command:
+            cmd: docker compose run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            chdir: "{{ migration_caddy_dir }}"
+          changed_when: false
+
+        - name: Start the application router and load the validated configuration
+          ansible.builtin.command:
+            cmd: "docker compose {{ item }}"
+            chdir: "{{ migration_caddy_dir }}"
+          loop:
+            - up -d --wait caddy
+            - exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+          changed_when: true
+
     - name: Report infrastructure handoff
+      when: not migration_primary_https | default(false) | bool
       ansible.builtin.debug:
         msg: >-
           Site staged only. Configure shared HTTPS through ansible-playbooks and rerun

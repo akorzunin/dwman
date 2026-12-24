@@ -21,10 +21,81 @@ class MigrationTests(unittest.TestCase):
         )
 
     def test_syntax(self):
-        for name in ("migrate.yml", "prepare-https.yml", "deploy.yml", "github-handoff.yml", "backup.yml", "backup-db.yml"):
+        for name in ("move-test.yml", "migrate.yml", "prepare-https.yml", "deploy.yml", "github-handoff.yml", "backup.yml", "backup-db.yml"):
             with self.subTest(name=name):
                 result = self.run_play(DEPLOY / name, "--syntax-check")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_move_requires_exact_confirmation_and_all_phases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            inventory = Path(directory) / 'hosts.yml'
+            inventory.write_text('all:\n  hosts:\n    dyn1: {ansible_host: 192.0.2.1}\n    dyn2: {ansible_host: 192.0.2.2}\n')
+            for opts in ('migration_confirm=dyn1:dyn2:test', 'migration_confirm=dyn2:dyn1:test migration_action=stage'):
+                result = self.run_play(DEPLOY / 'move-test.yml', '-i', str(inventory), '-e',
+                                       'migration_source=dyn2 migration_destination=dyn1 ' + opts)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Supply migration_source', result.stdout)
+                self.assertNotIn('Require the GitHub test target', result.stdout)
+
+    def test_move_freezes_only_test_before_stage_and_releases_it_after_validation(self):
+        plays = yaml.safe_load((DEPLOY / 'move-test.yml').read_text())
+        self.assertTrue(plays[1]['vars']['migration_primary_https'])
+        self.assertEqual(plays[2]['ansible.builtin.import_playbook'], 'migrate.yml')
+        freeze = plays[3]['tasks']
+        commands = [t['ansible.builtin.command']['argv'] for t in freeze if 'ansible.builtin.command' in t]
+        self.assertEqual(commands[0][:4], ['gh', 'variable', 'set', 'SERVER_GROUP'])
+        self.assertEqual(commands[0][-4:], ['--env', 'test', '--body', 'dwman_migration_paused'])
+        self.assertEqual(commands[1][:4], ['gh', 'variable', 'get', 'SERVER_GROUP'])
+        self.assertEqual(freeze[-1]['ansible.builtin.import_tasks'], 'require-idle.yml')
+        self.assertEqual([p['vars']['migration_action'] for p in plays[4:6]], ['stage', 'cutover'])
+        self.assertIn('migration_review.user_input', plays[6]['tasks'][1]['ansible.builtin.assert']['that'])
+        self.assertEqual(plays[7]['ansible.builtin.import_playbook'], 'github-handoff.yml')
+        self.assertTrue(plays[7]['vars']['migration_github_apply'])
+        handoff = yaml.safe_load((DEPLOY / 'github-handoff.yml').read_text())[0]
+        self.assertEqual(list(handoff['vars']['migration_github_variables'])[-1], 'SERVER_GROUP')
+
+    def test_public_checks_use_workstation_and_validate_tls(self):
+        cutover = yaml.safe_load((DEPLOY / 'migration-cutover.yml').read_text())
+        handoff = yaml.safe_load((DEPLOY / 'github-handoff-apply.yml').read_text())
+        for tasks in (cutover, handoff):
+            self.assertIn('verify-public.yml', [t.get('ansible.builtin.import_tasks') for t in tasks])
+        dns, health = yaml.safe_load((DEPLOY / 'verify-public.yml').read_text())
+        login = next(t for t in cutover if t.get('register') == 'migration_login')
+        for task in (dns, health, login):
+            self.assertEqual(task['delegate_to'], 'remote_workstation')
+            self.assertEqual(task['vars']['ansible_connection'], 'ssh')
+        for task, status in ((health, 200), (login, [302, 307])):
+            uri = task['ansible.builtin.uri']
+            self.assertTrue(uri['validate_certs'])
+            self.assertFalse(uri['use_proxy'])
+            self.assertEqual(uri['follow_redirects'], 'none')
+            self.assertEqual(uri['status_code'], status)
+
+    def test_scoped_github_inventory_roundtrips_with_its_own_password(self):
+        tasks = yaml.safe_load((DEPLOY / 'github-handoff-apply.yml').read_text())
+        start = next(i for i, t in enumerate(tasks) if 'migration_ci_password' in t.get('ansible.builtin.set_fact', {}))
+        end = next(i for i, t in enumerate(tasks) if t['name'].startswith('Set only the migration-owned'))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gh = root / 'gh'
+            gh.write_text('#!/bin/sh\nset -eu\ntest "$1 $2" = "secret set"\ncat > "$(dirname "$0")/$3"\n')
+            gh.chmod(0o700)
+            inventory = {'all': {'hosts': {'dyn1': {'ansible_private_key': 'fixture-only'}}}}
+            play = [{'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
+                     'environment': {'PATH': str(root) + os.pathsep + os.environ['PATH']},
+                     'vars': {'migration_github_inventory': inventory, 'migration_github_pins': 'fixture-pin',
+                              'migration_github_repo': 'example/fixture', 'migration_environment': 'test'},
+                     'tasks': tasks[start:end]}]
+            path = root / 'upload.yml'
+            path.write_text(yaml.safe_dump(play))
+            result = self.run_play(path)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn('fixture-only', result.stdout)
+            self.assertEqual((root / 'SSH_KNOWN_HOSTS').read_text(), 'fixture-pin')
+            result = subprocess.run(['ansible-vault', 'view', '--vault-password-file', str(root / 'ANSIBLE_PASS'),
+                                     str(root / 'ANSIBLE_HOSTS')], env=ENV, text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(yaml.safe_load(result.stdout), inventory)
 
     def test_unsafe_calls_fail_before_remote_tasks(self):
         for extra in (

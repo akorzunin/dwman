@@ -1,0 +1,19 @@
+---
+- name: Refuse migration while a test branch workflow is active
+  ansible.builtin.command:
+    argv:
+      - gh
+      - api
+      - --method
+      - GET
+      - "repos/{{ migration_github_repo }}/actions/runs"
+      - -f
+      - "branch={{ migration_environment }}"
+      - -f
+      - "status={{ item }}"
+      - --jq
+      - .total_count
+  loop: [queued, in_progress, waiting, pending, requested]
+  register: migration_github_active
+  changed_when: false
+  failed_when: migration_github_active.rc != 0 or migration_github_active.stdout | trim != '0'
